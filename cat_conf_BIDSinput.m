@@ -15,11 +15,22 @@ function bidsinput = cat_conf_BIDSinput(expert)
 % Dependencies produced:
 %   "BIDS: cross-sectional files"     -> CAT: Segmentation / Volumes
 %   "BIDS: longitudinal (Subj k)"     -> CAT: Longitudinal / Subject k
+%   "BIDS: timepoint i/N [...]"       -> CAT: Longitudinal / Timepoints / Timepoint i
 %   "BIDS: all files"                 -> anything else
 %
 % The cross-sectional / longitudinal split is automatic: subjects with
 % zero or one session go to the cross-sectional list, subjects with two or
 % more sessions go to the longitudinal lists.
+%
+% Longitudinal subjects are additionally grouped by their exact set of
+% session labels (e.g. all {ses-1,ses-2,ses-3} subjects form one group),
+% and one "timepoint" dependency is produced per session within each group,
+% holding the same subjects in the same order across all of a group's
+% timepoints - directly usable in "CAT: Longitudinal"'s "Timepoints" input
+% mode instead of wiring every subject in by hand. See cat_io_BIDSquery.m
+% for how the chronological order of non-numeric session labels (e.g.
+% "pre"/"post") is determined, and the "Session order" option below to
+% override it.
 %
 % See also cat_io_BIDSquery, cat_io_BIDS, tbx_cfg_cat
 % ______________________________________________________________________
@@ -113,6 +124,22 @@ function bidsinput = cat_conf_BIDSinput(expert)
     'Participants that are missing from participants.tsv are excluded and reported. '
     ''};
 
+  sesorder           = cfg_entry;
+  sesorder.tag       = 'sesorder';
+  sesorder.name      = 'Session order (chronological)';
+  sesorder.strtype   = 's';
+  sesorder.num       = [0 Inf];
+  sesorder.val       = {''};
+  sesorder.help      = {
+    'Chronological order of session labels, used to build the "timepoint" dependencies below for longitudinal data. '
+    ''
+    'Only needed when session labels are not plain numbers: if every subject in a group uses labels like ses-1, ses-2, ... the order is detected automatically. Non-numeric labels (e.g. "pre"/"post") fall back to alphabetical order, which is reported as a warning in the MATLAB command window since it may not match chronological reality - check that warning and set this option if it is wrong. '
+    ''
+    'Format: comma separated "label:rank" pairs, e.g. "pre:1,post:2,follow-up:3". The "ses-" prefix is optional. Only applied to a group of subjects whose session labels are fully covered by this list; other groups still use automatic detection. '
+    ''
+    'Recommended workflow: run this module once with this field left empty. The command window warning for any non-numeric group prints a ready-to-paste suggestion built from the exact labels found in your dataset (e.g. "pre:1,post:2"). Paste that in and only correct the numbers - the label spelling is already guaranteed correct, so you never have to retype (and risk misspelling) a session label by hand. '
+    ''};
+
   verb               = cfg_menu;
   verb.tag           = 'verb';
   verb.name          = 'Verbose output';
@@ -125,7 +152,7 @@ function bidsinput = cat_conf_BIDSinput(expert)
   bidsinput          = cfg_exbranch;
   bidsinput.tag      = 'bidsinput';
   bidsinput.name     = 'BIDS: Data selection';
-  bidsinput.val      = {bidsdir suffix sub ses acq run tsvfilter verb};
+  bidsinput.val      = {bidsdir suffix sub ses acq run tsvfilter sesorder verb};
   bidsinput.prog     = @cat_conf_BIDSinput_run;
   bidsinput.vout     = @vout_BIDSinput;
   bidsinput.help     = {
@@ -134,7 +161,8 @@ function bidsinput = cat_conf_BIDSinput(expert)
     'This module replaces the manual selection of individual NIfTI files. It scans the dataset, applies the entity and participants.tsv filters, and then splits the result automatically: '
     ''
     '  * subjects with no or exactly one session become the "cross-sectional files" dependency, which is meant for "CAT: Segmentation"; '
-    '  * subjects with two or more sessions become one "longitudinal (Subj k)" dependency each, which is meant for the "Subject" entries of "CAT: Longitudinal". '
+    '  * subjects with two or more sessions become one "longitudinal (Subj k)" dependency each, which is meant for the "Subject" entries of "CAT: Longitudinal"; '
+    '  * the same longitudinal subjects are also grouped by their exact set of session labels and offered as "timepoint i/N" dependencies (same subjects, same order, across all timepoints of a group), meant for the "Timepoints" entries of "CAT: Longitudinal" - much less manual wiring for large cohorts. See "Session order" below for datasets with non-numeric session labels. '
     ''
     'Subjects that are skipped (no anat directory, no matching file, filtered out) are reported in the MATLAB command window so that an incomplete selection does not pass unnoticed. '
     ''
@@ -164,6 +192,18 @@ function dep = vout_BIDSinput(job)
     cdep.src_output = substruct('.','longsubjects','{}',{k});
     cdep.tgt_spec   = cfg_findspec({{'filter','image','strtype','e'}});
     dep(end+1)      = cdep; %#ok<AGROW>
+  end
+
+  for g = 1:numel(out.timepointgroups)
+    tg = out.timepointgroups(g);
+    for ti = 1:numel(tg.sessions)
+      cdep            = cfg_dep;
+      cdep.sname      = sprintf('BIDS: timepoint %d/%d [%s] (%d subjects)', ...
+                          ti, numel(tg.sessions), strjoin(tg.sessions,','), numel(tg.subjects));
+      cdep.src_output = substruct('.','timepointgroups','()',{g},'.','files','{}',{ti});
+      cdep.tgt_spec   = cfg_findspec({{'filter','image','strtype','e'}});
+      dep(end+1)      = cdep; %#ok<AGROW>
+    end
   end
 
   cdep            = cfg_dep;

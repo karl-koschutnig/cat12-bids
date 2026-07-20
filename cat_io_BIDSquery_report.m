@@ -38,6 +38,15 @@ function cat_io_BIDSquery_report(out, verb)
     end
   end
 
+  if isfield(out,'timepointgroups') && ~isempty(out.timepointgroups)
+    fprintf('\n  timepoint groups:\n');
+    for gi = 1:numel(out.timepointgroups)
+      tg = out.timepointgroups(gi);
+      fprintf('    [%-30s] %3d subjects   order: %s\n', ...
+        strjoin(tg.sessions,','), numel(tg.subjects), tg.orderSource);
+    end
+  end
+
   % -- warnings ------------------------------------------------------
   warned = false;
 
@@ -70,6 +79,30 @@ function cat_io_BIDSquery_report(out, verb)
   warned = listwarn(warned, m.multiple_runs_single_session, ...
     ['has several files within a single session (runs/acquisitions) - ' ...
      'treated as cross-sectional, NOT longitudinal']);
+  warned = listwarn(warned, m.timepoint_duplicate_session, ...
+    ['has more than one file under the same session label - excluded ' ...
+     'from timepoint grouping (cannot be aligned to one timepoint slot)']);
+  for i = 1:numel(m.timepoint_order_fallback)
+    warned = warn(['Chronological order of sessions [%s] could not be inferred ' ...
+      '(non-numeric labels) - used ALPHABETICAL order as a guess. Verify this is ' ...
+      'correct.\n'], m.timepoint_order_fallback(i).labels);
+    cwrite(['    Suggested "Session order" (label spelling copied from your ' ...
+      'dataset, edit the numbers if the guess above is wrong): %s\n'], ...
+      m.timepoint_order_fallback(i).sesorder);
+  end
+  for i = 1:numel(m.timepoint_order_partial)
+    warned = warn(['Session order override does not cover all labels [%s] - fell ' ...
+      'back to automatic detection for this group. If this is a typo, compare ' ...
+      'against the suggestion below.\n'], m.timepoint_order_partial(i).labels);
+    cwrite(['    Suggested "Session order" (label spelling copied from your ' ...
+      'dataset): %s\n'], m.timepoint_order_partial(i).sesorder);
+  end
+  if isfield(m,'timepoint_order_date_mismatch')
+    for i = 1:numel(m.timepoint_order_date_mismatch)
+      warned = warn(['Acquisition date check: %s. The JSON sidecars disagree ' ...
+        'with the session order used above - please verify.\n'], m.timepoint_order_date_mismatch{i});
+    end
+  end
 
   if ~warned && ~isempty(out.files)
     fprintf('  no missing data detected.\n');

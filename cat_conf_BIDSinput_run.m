@@ -9,6 +9,9 @@ function out = cat_conf_BIDSinput_run(job)
 %   out.longsubjects  .. 1xS cell, one cellstr of files per longitudinal
 %                        subject (subjects with >=2 sessions)
 %   out.long          .. all longitudinal files in one list
+%   out.timepointgroups .. per-session-label-set groups with ordered,
+%                        subject-aligned per-timepoint file lists, see
+%                        cat_io_BIDSquery.m
 %   out.files         .. every matching file
 %
 % The module itself does not process anything - it only resolves the
@@ -29,6 +32,7 @@ function out = cat_conf_BIDSinput_run(job)
   out.long          = res.long;
   out.longsubjects  = res.longsubjects;
   out.longsublabels = res.longsublabels;
+  out.timepointgroups = res.timepointgroups;
   out.subjects      = res.subjects;
   out.bidsdir       = res.bidsdir;
 

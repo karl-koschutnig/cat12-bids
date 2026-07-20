@@ -31,6 +31,8 @@ function out = cat_io_BIDSquery(bidsdir, opt)
 %    .acq             .. regexp on the acq- entity ('' = any)
 %    .run             .. regexp on the run- entity ('' = any)
 %    .tsvfilter       .. participants.tsv filter, see below ('' = off)
+%    .sesorder        .. manual chronological session order, see below
+%                        ('' = auto-detect)
 %    .verb            .. 0-quiet, 1-summary (default), 2-detailed
 %
 %   .tsvfilter is a char expression of the form  "column op value", e.g.
@@ -39,6 +41,34 @@ function out = cat_io_BIDSquery(bidsdir, opt)
 %   when both sides parse as numbers, otherwise a case-insensitive string
 %   comparison. Subjects missing from participants.tsv are reported and
 %   excluded.
+%
+%   .sesorder resolves the chronological order of session labels for the
+%   timepoint grouping (see .timepointgroups below). BIDS session labels
+%   are arbitrary strings (e.g. "pre"/"post"), so this cannot always be
+%   inferred:
+%     - if every session label in a group of subjects reduces to a plain
+%       number (ses-1, ses-01, ses-2, ...), the numeric order is used
+%       automatically, no option needed.
+%     - otherwise the order falls back to alphabetical, WITH A WARNING,
+%       since that is a guess that may not match chronological reality.
+%     - .sesorder overrides both: a comma separated list of "label:rank"
+%       pairs, e.g.  'pre:1,post:2,follow-up:3'.  The 'ses-' prefix on
+%       labels is optional. Only groups whose labels are fully covered by
+%       .sesorder use it; other groups still use numeric/alphabetical
+%       detection.
+%     - whenever the alphabetical fallback is used (or .sesorder does not
+%       fully cover a group), the report prints a ready-to-paste
+%       "label:rank" suggestion built from the exact labels found on disk,
+%       numbered by the guessed order. Copying it into .sesorder and only
+%       correcting the numbers avoids ever having to retype - and risk
+%       misspelling - a session label by hand.
+%     - independently of the above, whenever the T1w JSON sidecars carry
+%       AcquisitionDateTime (or AcquisitionDate/AcquisitionTime), the
+%       chosen order is cross-checked against the real scan dates and a
+%       warning is raised on disagreement. This is a sanity check only and
+%       never changes the order itself (DICOM dates can be anonymized or
+%       shifted), so it never fires unless dates are actually available and
+%       actually disagree.
 %
 %   out               .. result structure
 %    .bidsdir         .. resolved dataset root
@@ -52,6 +82,22 @@ function out = cat_io_BIDSquery(bidsdir, opt)
 %    .longsubjects    .. 1xS cell, one cellstr of files per longitudinal
 %                        subject -> feed into the longitudinal pipeline
 %    .longsublabels   .. labels belonging to .longsubjects
+%    .timepointgroups .. 1xG struct array, one entry per distinct SET of
+%                        session labels among the longitudinal subjects
+%                        (e.g. all subjects with exactly {ses-1,ses-2,ses-3}
+%                        form one group; {ses-pre,ses-post} forms another).
+%                        Subjects whose session labels repeat (e.g. two
+%                        runs under the same session) are excluded and
+%                        reported, since they cannot be aligned to a single
+%                        timepoint slot.
+%     .sessions       .. 1xN cellstr, session labels in chronological order
+%     .subjects       .. 1xM cellstr, subject labels, same order in every
+%                        timepoint of this group
+%     .files          .. 1xN cell of Mx1 cellstr, one per timepoint, in
+%                        .subjects order -> feed into the "Timepoints" mode
+%                        of the longitudinal pipeline, one .files{i} per
+%                        timepoint
+%     .orderSource    .. 'numeric' | 'user' | 'alpha-fallback'
 %    .missing         .. report of things worth telling the user, see
 %                        cat_io_BIDSquery_report
 %
@@ -81,12 +127,14 @@ function out = cat_io_BIDSquery(bidsdir, opt)
   def.acq       = '';
   def.run       = '';
   def.tsvfilter = '';
+  def.sesorder  = '';
   def.verb      = 1;
   opt = cat_io_checkinopt(opt,def);
 
   opt.suffix = cellstr(opt.suffix);
   opt.sub    = normalizeLabels(opt.sub,'sub-');
   opt.ses    = normalizeLabels(opt.ses,'ses-');
+  opt.sesordermap = parseSesOrder(opt.sesorder);
 
   bidsdir = char(bidsdir);
   if ~isempty(bidsdir) && bidsdir(end) == filesep, bidsdir(end) = []; end
@@ -235,6 +283,256 @@ function out = finalize(out,files,opt)
 
   out.ncross = numel(out.cross);
   out.nlong  = numel(out.long);
+
+  [out.timepointgroups, out.missing] = buildTimepointGroups(out, ses, subidx, opt);
+end
+%==========================================================================
+function [tpg, missing] = buildTimepointGroups(out, ses, subidx, opt)
+%buildTimepointGroups. Group longitudinal subjects by their session-label
+% set, order each group's sessions, and align files into per-timepoint
+% lists with a consistent subject order.
+%
+% missing is out.missing threaded through and returned explicitly: structs
+% are pass-by-value in MATLAB/Octave, so mutating out.missing inside this
+% function would otherwise silently vanish when it returns.
+
+  missing = out.missing;
+  tpg = struct('sessions',{},'subjects',{},'files',{},'orderSource',{});
+
+  % -- collect each longitudinal subject's own (label -> file) pairs -----
+  subsessions = {};   % {si}.labels, {si}.files, aligned 1:1
+  for si = 1:numel(out.subjects)
+    sel = subidx == si;
+    if out.nses(si) <= 1, continue; end
+
+    slabels = ses(sel);
+    sfiles  = out.files(sel);
+    if numel(unique(slabels)) < numel(slabels)
+      % a duplicate session label (e.g. two runs under one session) cannot
+      % be aligned to a single timepoint slot
+      missing.timepoint_duplicate_session{end+1} = out.subjects{si};
+      continue
+    end
+
+    subsessions{end+1} = struct('sub',out.subjects{si},'labels',{slabels},'files',{sfiles}); %#ok<AGROW>
+  end
+  if isempty(subsessions), return; end
+
+  % -- group by the exact set of session labels ---------------------------
+  groupkeys = cellfun(@(s) strjoin(sort(lower(s.labels)),'|'), subsessions, 'UniformOutput', false);
+  [ukeys,~,gidx] = unique(groupkeys);
+
+  for gi = 1:numel(ukeys)
+    members = subsessions(gidx == gi);
+    labels  = members{1}.labels;   % identical set for every member by construction
+
+    [orderedLabels, orderSource, covered] = orderSessionLabels(labels, opt.sesordermap);
+    % A ready-to-paste "label:rank" suggestion built from the REAL detected
+    % labels (never from what the user typed), so fixing a wrong guess only
+    % means editing numbers - never retyping a label and risking a typo.
+    suggestion = struct('labels',{strjoin(orderedLabels,',')}, 'sesorder',{suggestSesOrder(orderedLabels)});
+    if ~isempty(opt.sesordermap) && ~covered
+      missing.timepoint_order_partial(end+1) = suggestion;
+    end
+    if strcmp(orderSource,'alpha-fallback')
+      missing.timepoint_order_fallback(end+1) = suggestion;
+    end
+
+    % Basic sanity check: if the T1w JSON sidecars carry AcquisitionDateTime
+    % (or AcquisitionDate/AcquisitionTime), compare the real scan dates
+    % against the chosen order and warn on disagreement. This never changes
+    % the order itself - DICOM dates can be anonymized/shifted, so an
+    % automatic decision should not be built on them - but a mismatch is a
+    % strong, actionable signal that the order (or the data) may be wrong.
+    missing.timepoint_order_date_mismatch = [missing.timepoint_order_date_mismatch, ...
+      checkAcquisitionDates(members, orderedLabels)];
+
+    msubjects = cellfun(@(m) m.sub, members, 'UniformOutput', false);
+    mfiles    = cell(1,numel(orderedLabels));
+    for ti = 1:numel(orderedLabels)
+      mfiles{ti} = cell(numel(members),1);
+      for mi = 1:numel(members)
+        lidx = find(strcmpi(members{mi}.labels, orderedLabels{ti}),1);
+        mfiles{ti}{mi} = members{mi}.files{lidx};
+      end
+    end
+
+    tpg(end+1) = struct( ...
+      'sessions',    {orderedLabels}, ...
+      'subjects',    {msubjects}, ...
+      'files',       {mfiles}, ...
+      'orderSource', orderSource );
+  end
+end
+%==========================================================================
+function mismatches = checkAcquisitionDates(members, orderedLabels)
+%checkAcquisitionDates. Warn-only cross-check of the chosen session order
+% against real acquisition dates from the T1w JSON sidecars, per subject.
+% Silently skipped for a subject whenever any date in that subject's
+% sequence is missing or unparseable - this is a sanity check, not an
+% ordering method, so partial data must never produce a false positive.
+
+  mismatches = {};
+  for mi = 1:numel(members)
+    m = members{mi};
+    dates = nan(1,numel(orderedLabels));
+    for ti = 1:numel(orderedLabels)
+      lidx = find(strcmpi(m.labels, orderedLabels{ti}),1);
+      dates(ti) = readAcquisitionDate(m.files{lidx});
+    end
+    if any(isnan(dates)), continue; end
+
+    if ~issorted(dates)
+      [~,dateidx] = sort(dates);
+      mismatches{end+1} = sprintf('%s: label order [%s] but acquisition dates suggest [%s]', ...
+        m.sub, strjoin(orderedLabels,','), strjoin(orderedLabels(dateidx),',')); %#ok<AGROW>
+    end
+  end
+end
+%==========================================================================
+function dn = readAcquisitionDate(niifile)
+%readAcquisitionDate. Serial date number from a T1w JSON sidecar, or NaN.
+% Looks for AcquisitionDateTime, falling back to AcquisitionDate (+
+% AcquisitionTime). Never errors - a missing/malformed/absent sidecar is
+% the expected common case, not a failure.
+
+  dn = NaN;
+
+  [pth,nam,ext] = fileparts(niifile);
+  if strcmpi(ext,'.gz'), [~,nam] = fileparts(nam); end
+  jsonfile = fullfile(pth,[nam '.json']);
+  if ~exist(jsonfile,'file'), return; end
+
+  fid = fopen(jsonfile,'r');
+  if fid < 0, return; end
+  raw = fread(fid,inf,'*char')';
+  fclose(fid);
+
+  try
+    S = jsondecode(raw);
+  catch
+    return
+  end
+  if ~isstruct(S), return; end
+
+  str = '';
+  if isfield(S,'AcquisitionDateTime') && ~isempty(S.AcquisitionDateTime)
+    str = S.AcquisitionDateTime;
+  elseif isfield(S,'AcquisitionDate') && ~isempty(S.AcquisitionDate)
+    str = S.AcquisitionDate;
+    if isfield(S,'AcquisitionTime') && ~isempty(S.AcquisitionTime)
+      str = [str 'T' S.AcquisitionTime];
+    end
+  end
+  if isempty(str) || ~ischar(str), return; end
+
+  % strip fractional seconds and any trailing timezone marker - only the
+  % relative order matters here, sub-second precision is not needed
+  str = regexprep(str,'\.\d+','');
+  str = regexprep(str,'Z$','');
+
+  fmts = {'yyyy-mm-ddTHH:MM:SS','yyyy-mm-dd HH:MM:SS','yyyy-mm-dd'};
+  for fi = 1:numel(fmts)
+    try
+      dn = datenum(str, fmts{fi}); %#ok<DATNM>
+      return
+    catch
+    end
+  end
+end
+%==========================================================================
+function s = suggestSesOrder(orderedLabels)
+%suggestSesOrder. Build a copy-pasteable "label:rank" string from labels
+% exactly as found on disk, numbered in the given (already decided) order.
+% Meant to be pasted into the "Session order" option: only the numbers may
+% need correcting, the label spelling is guaranteed to match the dataset.
+
+  parts = cell(1,numel(orderedLabels));
+  for i = 1:numel(orderedLabels)
+    parts{i} = sprintf('%s:%d', orderedLabels{i}, i);
+  end
+  s = strjoin(parts,',');
+end
+%==========================================================================
+function [orderedLabels, orderSource, covered] = orderSessionLabels(labels, sesordermap)
+%orderSessionLabels. Determine chronological order for one label set.
+
+  labels = labels(:)';
+
+  % user override, only if it fully covers this label set
+  covered = ~isempty(sesordermap) && all(isKeyCI(sesordermap, labels));
+  if covered
+    ranks = cellfun(@(l) valueCI(sesordermap,l), labels);
+    [~,idx] = sort(ranks);
+    orderedLabels = labels(idx);
+    orderSource   = 'user';
+    return
+  end
+
+  % numeric: every label reduces to a plain integer (optionally 'ses-' led)
+  nums = nan(size(labels));
+  isnum = true;
+  for i = 1:numel(labels)
+    l = labels{i};
+    if strncmpi(l,'ses-',4), l = l(5:end); end
+    if isempty(regexp(l,'^\d+$','once')), isnum = false; break; end
+    nums(i) = str2double(l);
+  end
+  if isnum
+    [~,idx] = sort(nums);
+    orderedLabels = labels(idx);
+    orderSource   = 'numeric';
+    return
+  end
+
+  % last resort: alphabetical, flagged so the caller can warn
+  [~,idx] = sort(lower(labels));
+  orderedLabels = labels(idx);
+  orderSource   = 'alpha-fallback';
+end
+%==========================================================================
+function map = parseSesOrder(str)
+%parseSesOrder. Parse "label:rank,label:rank,..." into a containers.Map.
+% containers.Map is available since MATLAB R2008b and in all supported
+% Octave versions, so no portability fallback is needed.
+
+  map = containers.Map('KeyType','char','ValueType','double');
+  str = strtrim(str);
+  if isempty(str), return; end
+
+  items = strsplit(str,',');
+  for i = 1:numel(items)
+    kv = strsplit(strtrim(items{i}),':');
+    if numel(kv) ~= 2
+      error('cat_io_BIDSquery:badSesOrder', ...
+        ['Cannot parse session order "%s". Expected comma separated ' ...
+         '"label:rank" pairs, e.g. "pre:1,post:2,follow-up:3".'], str);
+    end
+    label = strtrim(kv{1});
+    if strncmpi(label,'ses-',4), label = label(5:end); end
+    rank = str2double(strtrim(kv{2}));
+    if isnan(rank)
+      error('cat_io_BIDSquery:badSesOrder', ...
+        'Rank for session label "%s" is not a number.', kv{1});
+    end
+    map(lower(label)) = rank;
+  end
+end
+%==========================================================================
+function tf = isKeyCI(map, labels)
+%isKeyCI. True per label if a case-insensitive, 'ses-'-stripped key exists.
+  tf = false(size(labels));
+  for i = 1:numel(labels)
+    l = labels{i};
+    if strncmpi(l,'ses-',4), l = l(5:end); end
+    tf(i) = isKey(map, lower(l));
+  end
+end
+%==========================================================================
+function v = valueCI(map, label)
+%valueCI. Look up a label the same way isKeyCI matched it.
+  if strncmpi(label,'ses-',4), label = label(5:end); end
+  v = map(lower(label));
 end
 %==========================================================================
 function files = natsortunique(files)
@@ -424,5 +722,9 @@ function r = emptyReport()
     'tsv_filtered_out',            {{}}, ...
     'no_anat_dir',                 {{}}, ...
     'no_matching_file',            {{}}, ...
-    'multiple_runs_single_session',{{}} );
+    'multiple_runs_single_session',{{}}, ...
+    'timepoint_duplicate_session', {{}}, ...
+    'timepoint_order_fallback',    struct('labels',{},'sesorder',{}), ...
+    'timepoint_order_partial',     struct('labels',{},'sesorder',{}), ...
+    'timepoint_order_date_mismatch',{{}} );
 end
